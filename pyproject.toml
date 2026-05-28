@@ -1,19 +1,30 @@
 [project]
 name = "gemini-gitlab-agent"
 version = "0.1.0"
-description = "A Gemini-on-Vertex-AI agent that uses the official GitLab Duo MCP server to audit merge requests for AI-generated content and post reviewer-ready summaries."
+description = "Gemini 2.5 Flash ADK agent that triages GitLab merge requests via the GitLab MCP server, returning a merge verdict with verbatim evidence."
 readme = "README.md"
-requires-python = ">=3.11"
-dependencies = [
-  "google-adk>=0.4.0",
-  "mcp>=1.0.0",
-]
-license = { text = "Apache-2.0" }
+license = { text = "MIT" }
 authors = [{ name = "Mukunda Katta" }]
+requires-python = ">=3.10"
+dependencies = [
+    "google-adk>=2.0.0",
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.urls]
+Homepage = "https://github.com/MukundaKatta/gemini-gitlab-agent"
 
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["agent"]
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

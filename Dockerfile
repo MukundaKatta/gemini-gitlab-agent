@@ -1,13 +1,12 @@
-# Cloud Run image: Python only — the GitLab Duo MCP is reached over HTTP at
-# https://<gitlab.host>/api/v4/mcp, no local server process required.
+# Cloud Run container for the stub-mode demo.
+# pip install . installs the src-layout package plus FastAPI/uvicorn, so
+# main.py's `import gemini_gitlab_agent` resolves at runtime.
 FROM python:3.12-slim
 
 WORKDIR /app
-COPY pyproject.toml ./
-COPY agent ./agent
+COPY . .
 RUN pip install --no-cache-dir .
 
+# Cloud Run injects PORT (default 8080). Stub mode is the default in main.py.
 ENV PORT=8080
-EXPOSE 8080
-
-CMD ["adk", "web", "--host=0.0.0.0", "--port=8080", "."]
+CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT}"]

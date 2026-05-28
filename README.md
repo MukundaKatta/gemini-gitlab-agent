@@ -1,91 +1,156 @@
 # gemini-gitlab-agent
 
-A Gemini 2.0 Flash agent on Vertex AI that audits **GitLab** merge requests for AI-generated content via the official **GitLab Duo MCP server**, with an optional **agent-safety-mcp** guardrail layer.
+A merge-request review agent built on **Google Cloud Agent Builder
+(ADK)**, **Vertex AI Gemini 2.5 Flash**, and the **GitLab MCP server**
+(`@zereight/mcp-gitlab`).
 
-Built for the Google Cloud Rapid Agent Hackathon — GitLab track.
+You name a merge request ("should I merge !418?"). The agent reads the
+MR, its diff, its pipeline status, and the project `CODEOWNERS`, then
+returns a merge **VERDICT** with byte-for-byte evidence: the exact
+pipeline status, the exact labels, the exact changed file paths, and the
+exact owner teams. No paraphrasing.
 
-## Architecture
+Built for the Google Cloud Rapid Agent Hackathon, GitLab partner track.
+Deadline: 2026-06-11.
+
+## What it does
+
+The agent uses the four read-only operations the GitLab MCP server
+exposes:
+
+1. `list_merge_requests(project_id, state)` lists the open MRs.
+2. `get_merge_request(project_id, merge_request_iid)` reads the title,
+   description, draft flag, labels, `detailed_merge_status`,
+   `changes_count`, and head pipeline status.
+3. `get_merge_request_diffs(project_id, merge_request_iid)` lists every
+   changed file with addition/deletion counts.
+4. `get_file_contents(project_id, file_path)` reads `CODEOWNERS` so the
+   agent can map each changed path to its owner team (GitLab's
+   last-pattern-wins semantics).
+
+The answer is five labeled sections: **VERDICT**, **WHY**, **RISKS**,
+**REVIEWERS**, **NEXT STEP**. Every pipeline status, label, count, file
+path, and owner team is byte-for-byte from a tool result. The verdict is
+**BLOCK** when the pipeline is not `success`, the MR is Draft, it carries
+a `do-not-merge` label, the description is empty, or it touches a
+sensitive `config/` path; **APPROVE** only when the pipeline is
+`success`, it is not Draft, it has a description, and the diff is small;
+otherwise **REVIEW**.
+
+## Demo scenario
+
+Ask: `Should I merge MR !418 into main?`
+
+The agent:
+1. Lists three open MRs (`!412`, `!418`, `!420`).
+2. Reads `!418` ("Draft: refactor auth middleware"): pipeline `failed`,
+   `draft: true`, labels include `do-not-merge`, empty description,
+   `changes_count: 14`.
+3. Reads the diff: 14 files, 921 additions, including
+   `config/secrets.yaml` and `src/auth/middleware.js`.
+4. Reads `CODEOWNERS` and maps `src/auth/*` and `config/*` to
+   `@acme/security-team`.
+5. Returns **VERDICT: BLOCK !418** with the failing pipeline, the
+   `do-not-merge` label, `config/secrets.yaml`, and `@acme/security-team`
+   all quoted verbatim.
+
+**Live demo:** https://gemini-gitlab-agent-1030412920700.us-central1.run.app
+(stub mode, no credentials needed; see `DEPLOY.md`).
+
+## Quickstart (stub mode, zero cloud setup)
+
+```sh
+python -m venv .venv
+.venv/bin/pip install -e ".[dev]"
+
+# Run the deterministic smoke (no LLM call, no GitLab creds needed)
+.venv/bin/python smoke.py
+
+# Run the test suite
+.venv/bin/pytest -q
+```
+
+Stub mode is the default. The four tools return hand-written fixtures
+shaped exactly like the GitLab MCP server's responses, so agent behavior
+is identical between stub and real mode.
+
+## Real mode (live GitLab MCP server + Vertex AI Gemini)
+
+In real mode the agent is wired to the live GitLab MCP server over stdio
+via an ADK `McpToolset`. Set:
+
+```sh
+# Switch off stub mode -> the agent uses the GitLab MCP server
+export GEMINI_GITLAB_STUB=0
+
+# GitLab (the MCP server reads these)
+export GITLAB_TOKEN="<personal-access-token, read_api scope>"
+export GITLAB_API_URL="https://gitlab.com/api/v4"
+
+# Vertex AI Gemini
+export GOOGLE_CLOUD_PROJECT="my-gcp-project"
+export GOOGLE_CLOUD_LOCATION="us-central1"
+export GOOGLE_GENAI_USE_VERTEXAI=true
+```
+
+The MCP server itself is launched by ADK as:
+
+```sh
+npx -y @zereight/mcp-gitlab
+```
+
+with `GITLAB_READ_ONLY_MODE=true` so the agent can only read, never
+write. Then:
+
+```python
+from gemini_gitlab_agent.runner import ask
+print(ask("Should I merge MR !418 into main?", use_llm=True).final_text)
+```
+
+## Environment variables
+
+| Variable                   | Purpose                                    | Default |
+| -------------------------- | ------------------------------------------ | ------- |
+| `GEMINI_GITLAB_STUB`       | `1` = fixtures, `0` = live GitLab MCP      | `1`     |
+| `GITLAB_TOKEN`             | GitLab PAT (real mode only)                | unset   |
+| `GITLAB_API_URL`           | GitLab API base (real mode only)           | `https://gitlab.com/api/v4` |
+| `GOOGLE_CLOUD_PROJECT`     | Vertex AI project (LLM path only)          | unset   |
+| `GOOGLE_CLOUD_LOCATION`    | Vertex AI region                           | unset   |
+| `GOOGLE_GENAI_USE_VERTEXAI`| `true` to use Vertex AI Gemini             | unset   |
+
+## Output contract
+
+Five sections, in order, from `src/gemini_gitlab_agent/prompt.py`.
+
+- **VERDICT**: `BLOCK` / `APPROVE` / `REVIEW` + the MR reference.
+- **WHY**: 2-4 sentences, every status/label/count/path verbatim.
+- **RISKS**: bulleted risks tied to verbatim file paths or labels.
+- **REVIEWERS**: owner teams from CODEOWNERS with the matched path + line.
+- **NEXT STEP**: one concrete action.
+
+## Repo layout
 
 ```
-+--------------+          +---------------------+
-|   Browser    |  chat    |  ADK web UI on      |
-|  (judge)     +--------->|  Cloud Run          |
-+--------------+          +----------+----------+
-                                     |
-                                     | function-calling loop
-                                     v
-                          +----------+----------+
-                          |  Gemini 2.0 Flash   |
-                          |  on Vertex AI       |
-                          +----------+----------+
-                                     |
-                  HTTP MCP           |        HTTP MCP
-        +------------------+         |         +-----------------------+
-        | GitLab Duo MCP   |<--------+-------->| agent-safety-mcp      |
-        | /api/v4/mcp      |                   | (optional guardrails) |
-        +--------+---------+                   +-----------------------+
-                 |
-                 | Personal access token (api scope)
-                 v
-        +--------+---------+
-        | GitLab           |
-        | projects + MRs   |
-        +------------------+
+src/gemini_gitlab_agent/
+  __init__.py
+  agent.py     # build_agent() -> ADK LlmAgent with GitLab tools
+  prompt.py    # 5-section system prompt (VERDICT/WHY/RISKS/...)
+  runner.py    # ask() with use_llm toggle for tests vs Vertex AI
+  stubs.py     # fixtures shaped like the GitLab MCP server
+  tools.py     # 4 tools + real-mode McpToolset wiring
+
+tests/
+  conftest.py
+  test_tools.py
+  test_agent.py
+
+smoke.py        # end-to-end stub-mode smoke test
+main.py         # FastAPI entry for Cloud Run
+Procfile
+pyproject.toml
+LICENSE         # MIT
 ```
-
-- **Official MCP**: targets the GitLab Duo MCP endpoint (beta in GitLab 18.6+).
-- **AI-content audit**: the system prompt forces a per-hunk heuristic scan with cited evidence.
-- **Safety layer**: validate_args / check_egress / diff_snapshot live in a separate MCP service for layered defense.
-
-## Local dev
-
-Requires Python 3.11+. Create a GitLab personal access token with `api` scope at `<gitlab-host>/-/user_settings/personal_access_tokens`.
-
-```bash
-pip install -e .
-export GITLAB_HOST='https://gitlab.com'   # or your self-hosted host
-export GITLAB_TOKEN='glpat-...'
-export GOOGLE_GENAI_USE_VERTEXAI=TRUE
-export GOOGLE_CLOUD_PROJECT=<your-project>
-export GOOGLE_CLOUD_LOCATION=us-central1
-# Optional: layer on the safety guardrails
-export AGENT_SAFETY_MCP_URL=https://agent-safety-mcp-444075785245.us-central1.run.app/mcp
-
-adk web .
-```
-
-Then open http://localhost:8000.
-
-## Deploy to Cloud Run
-
-```bash
-adk deploy cloud_run --project="$GOOGLE_CLOUD_PROJECT" \
-  --region=us-central1 --service_name=gitlab-agent \
-  --with_ui --allow_origins='*' .
-```
-
-Set the following on the Cloud Run service:
-- `GOOGLE_GENAI_USE_VERTEXAI=TRUE`
-- `GOOGLE_CLOUD_PROJECT`
-- `GOOGLE_CLOUD_LOCATION`
-- `GITLAB_HOST`
-- `GITLAB_TOKEN`
-- `AGENT_SAFETY_MCP_URL` (optional)
-
-## What to ask it
-
-Once deployed against a GitLab project with open MRs:
-
-- "List the 5 open MRs in `mygroup/myproject`. For each, score the diff for AI-generated content."
-- "For MR !127, post a review-summary note citing the highest-risk hunks."
-- "Which contributor has the highest AI-content ratio in their MRs this month?"
-
-The agent calls the GitLab Duo MCP's MR + project + diff tools and grounds every finding in real GitLab data.
-
-## Why this isn't an extension of pre-existing work
-
-The Rapid Agent rules require projects to be newly created during the contest period, not modifications or extensions of earlier work. The agent in this repo is brand new: every Python file in `agent/` was written from scratch during the contest window, and the git history starts inside that window. The two MCP servers it talks to (the GitLab Duo MCP server, published by GitLab, and `agent-safety-mcp`) are consumed strictly over their public MCP protocol interface. There is no fork, no vendored copy, and no source-level modification of either. They are runtime dependencies, in the same sense a Cloud Run service depends on Vertex AI. The novel contribution is the agent itself: the prompt, the AI-content heuristic, the Cloud Run packaging, and the safety-layer composition.
 
 ## License
 
-Apache 2.0
+MIT, see `LICENSE`.
