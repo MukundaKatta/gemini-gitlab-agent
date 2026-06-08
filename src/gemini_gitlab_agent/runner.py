@@ -39,11 +39,20 @@ class AgentResponse:
     error: str | None = None
 
 
-_IID_RE = re.compile(r"!?\b(\d{1,7})\b")
+# GitLab merge requests are referenced as "!NNN". Prefer an explicit
+# bang-prefixed reference; only fall back to a bare integer when the
+# question contains no "!NNN" token. This keeps an incidental number in
+# the question (a year, a branch like "release-2024", an issue "#389")
+# from being mistaken for the MR iid.
+_BANG_IID_RE = re.compile(r"!(\d{1,7})\b")
+_BARE_IID_RE = re.compile(r"\b(\d{1,7})\b")
 
 
 def _extract_iid(question: str) -> int | None:
-    m = _IID_RE.search(question or "")
+    text = question or ""
+    m = _BANG_IID_RE.search(text)
+    if m is None:
+        m = _BARE_IID_RE.search(text)
     return int(m.group(1)) if m else None
 
 
@@ -65,10 +74,23 @@ def _parse_codeowners(content: str) -> list[tuple[str, list[str], str]]:
 
 
 def _codeowners_match(pattern: str, path: str) -> bool:
+    """Match a CODEOWNERS pattern against a changed file path.
+
+    Supports the forms that appear in real GitLab CODEOWNERS files:
+
+    - ``*`` catch-all.
+    - ``dir/*`` matches everything under ``dir/`` (e.g. ``src/auth/*``).
+    - ``dir/`` (trailing slash, no glob) also matches everything under
+      ``dir/`` -- GitLab treats a trailing-slash pattern as a directory
+      prefix, so ``config/`` owns ``config/secrets.yaml``.
+    - an exact path match otherwise.
+    """
     if pattern == "*":
         return True
     if pattern.endswith("/*"):
         return path.startswith(pattern[:-1])  # "src/auth/*" -> "src/auth/"
+    if pattern.endswith("/"):
+        return path.startswith(pattern)  # "config/" -> any path under config/
     return path == pattern
 
 
