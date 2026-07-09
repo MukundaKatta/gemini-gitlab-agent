@@ -26,7 +26,8 @@ exposes:
    changed file with addition/deletion counts.
 4. `get_file_contents(project_id, file_path)` reads `CODEOWNERS` so the
    agent can map each changed path to its owner team (GitLab's
-   last-pattern-wins semantics).
+   last-pattern-wins semantics, supporting `*`, `dir/*`, `dir/`, and
+   exact-path patterns).
 
 The answer is five labeled sections: **VERDICT**, **WHY**, **RISKS**,
 **REVIEWERS**, **NEXT STEP**. Every pipeline status, label, count, file
@@ -73,6 +74,20 @@ python -m venv .venv
 Stub mode is the default. The four tools return hand-written fixtures
 shaped exactly like the GitLab MCP server's responses, so agent behavior
 is identical between stub and real mode.
+
+### Tests with zero dependencies
+
+The deterministic core path (tools, triage renderer, CODEOWNERS matching)
+has no third-party imports, so the whole `tests/` suite also runs under
+the standard-library test runner with nothing installed:
+
+```sh
+GEMINI_GITLAB_STUB=1 python -m unittest discover -s tests
+```
+
+The one test that builds the ADK `LlmAgent` self-skips when `google-adk`
+is not present, so this command stays green in a bare interpreter. The
+`ci` GitHub Actions workflow runs exactly this across Python 3.10-3.12.
 
 ## Real mode (live GitLab MCP server + Vertex AI Gemini)
 
@@ -138,11 +153,13 @@ src/gemini_gitlab_agent/
   runner.py    # ask() with use_llm toggle for tests vs Vertex AI
   stubs.py     # fixtures shaped like the GitLab MCP server
   tools.py     # 4 tools + real-mode McpToolset wiring
+  py.typed     # PEP 561 marker: this package ships type hints
 
 tests/
   conftest.py
-  test_tools.py
-  test_agent.py
+  test_tools.py          # the four tools (unittest)
+  test_agent.py          # agent build + triage contract (unittest)
+  test_unittest_core.py  # runner, iid parsing, CODEOWNERS matching (unittest)
 
 smoke.py        # end-to-end stub-mode smoke test
 main.py         # FastAPI entry for Cloud Run
